@@ -1,0 +1,78 @@
+name: CI
+
+on:
+    push:
+    pull_request:
+
+permissions:
+    contents: read
+
+env:
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: 0
+
+jobs:
+    plugin:
+        name: Format, lint and test
+        runs-on: ubuntu-latest
+        services:
+            postgres:
+                image: postgres:19
+                env:
+                    POSTGRES_HOST_AUTH_METHOD: trust
+                ports:
+                    - 5432:5432
+                options: >-
+                    --health-cmd "pg_isready -U postgres"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+        env:
+            TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/inpost_pay_testing
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: dtolnay/rust-toolchain@master
+              with:
+                  toolchain: "1.100"
+                  components: rustfmt, clippy
+            - uses: Swatinem/rust-cache@v2
+            - run: cargo fmt --check
+            - run: cargo clippy --locked --all-targets -- -D warnings
+            - run: cargo test --locked
+            - name: Package contents
+              run: cargo package --locked --list
+
+    install:
+        name: Install into a fresh shop
+        runs-on: ubuntu-latest
+        services:
+            postgres:
+                image: postgres:19
+                env:
+                    POSTGRES_HOST_AUTH_METHOD: trust
+                ports:
+                    - 5432:5432
+                options: >-
+                    --health-cmd "pg_isready -U postgres"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: dtolnay/rust-toolchain@master
+              with:
+                  toolchain: "1.100"
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  workspaces: host
+            - name: Install the PostgreSQL client
+              run: sudo apt-get update && sudo apt-get install -y postgresql-client
+            - name: Install and buy
+              env:
+                  POSTGRES_URL: postgres://postgres@127.0.0.1:5432
+                  HOST_DIR: ${{ runner.temp }}/shop
+              run: mkdir -p "$HOST_DIR" && scripts/install-test.sh

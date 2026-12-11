@@ -1,0 +1,6 @@
+/target
+# Published by `rusty-register:publish`.
+/resources
+/public
+/storage
+/.env

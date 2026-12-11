@@ -1,0 +1,32 @@
+# A minimal shop on the core with only this plugin, as the README installs it. The install
+# test (`scripts/install-test.sh`) copies it outside the repository and swaps the path dependency
+# for the plugin's git revision when `PLUGIN_SOURCE=git`.
+[package]
+name = "inpost-pay-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+
+[lib]
+name = "app"
+
+[dependencies]
+laravel-rust = { version = "0.3", default-features = false, features = ["database-postgres"] }
+rusty-register = { version = "0.1.0", git = "https://github.com/cieplik206/rusty-register.git", branch = "main" }
+rusty-register-inpost-pay = { path = ".." }
+
+[dev-dependencies]
+base64 = "0.23"
+hex = "0.4"
+ring = "0.17"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
