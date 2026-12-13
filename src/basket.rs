@@ -1,13 +1,18 @@
 //! The basket as InPost shows it: the shop's own cart prices, VAT, discounts and delivery,
 //! computed by the core cart for a Polish address before InPost knows the customer's.
 
+use std::collections::HashMap;
+
 use laravel::db;
 use laravel::numeric::Decimal;
 use laravel::time::ToSpan;
 use rusty_register::checkout::cart::{Cart, CartSession};
 use rusty_register::models::checkout::{Cart as CartModel, CartItem};
 use rusty_register::models::customer::Customer;
+use rusty_register::models::product::ProductImage;
+use rusty_register::product::media_variants;
 use rusty_register::shipping;
+use rusty_register::support::{core, storage};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -166,10 +171,23 @@ async fn price(cart: &CartModel, config: &InPostPay) -> laravel::Result<Result<Q
     let Some(priced) = facade.get_cart().await? else {
         return Ok(Err(Unavailable::Cart));
     };
-    let items = priced.items().get().await?;
+    let rows = priced.all_items().get().await?;
+    let images = first_images(&rows).await?;
+    let (items, children): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.parent_id.is_none());
     let mut products = Vec::with_capacity(items.len());
     for item in &items {
-        products.push(product(item).await?);
+        let child = children.iter().find(|row| row.parent_id == Some(item.id));
+        let image = child
+            .and_then(|row| images.get(&row.product_id))
+            .or_else(|| images.get(&item.product_id));
+        let mut line = product(item, child);
+        if let Some(image) = image {
+            match image_url(image).await {
+                Ok(url) => line["product_image"] = Value::String(url),
+                Err(_) => tracing::warn!(image_id = image.id, "InPost Pay product image unavailable"),
+            }
+        }
+        products.push(line);
     }
 
     let base_price = Price::of(
@@ -284,14 +302,50 @@ async fn with_polish_address(facade: &Cart, cart: &CartModel) -> laravel::Result
 /// product's.
 pub async fn product_id(item: &CartItem) -> laravel::Result<String> {
     let child = item.children().first().await?;
-
-    Ok(child
-        .and_then(|child| child.sku)
-        .or_else(|| item.sku.clone())
-        .unwrap_or_else(|| item.product_id.to_string()))
+    Ok(line_id(item, child.as_ref()))
 }
 
-async fn product(item: &CartItem) -> laravel::Result<Value> {
+fn line_id(item: &CartItem, child: Option<&CartItem>) -> String {
+    child
+        .and_then(|child| child.sku.clone())
+        .or_else(|| item.sku.clone())
+        .unwrap_or_else(|| item.product_id.to_string())
+}
+
+async fn first_images(items: &[CartItem]) -> laravel::Result<HashMap<u32, ProductImage>> {
+    let mut first = HashMap::new();
+    if items.is_empty() {
+        return Ok(first);
+    }
+    let ids: Vec<_> = items.iter().map(|item| item.product_id).collect();
+    let images = ProductImage::query()
+        .filter(ProductImage::product_id.is_in(&ids))
+        .order_by(ProductImage::position)
+        .order_by(ProductImage::id)
+        .get()
+        .await?;
+    for image in images {
+        if !image.path.trim().is_empty() {
+            first.entry(image.product_id).or_insert(image);
+        }
+    }
+    Ok(first)
+}
+
+// The app cannot authenticate to a protected storefront's image cache.
+async fn image_url(image: &ProductImage) -> laravel::Result<String> {
+    if let Some(media) = media_variants::stored(image.id, &image.path).await? {
+        let sets = media_variants::sets(&media, "default").await?;
+        for role in ["thumb", "admin_thumb", "tile", "gallery"] {
+            if let Some(url) = sets[role]["src"].as_str() {
+                return Ok(core::site_url(url));
+            }
+        }
+    }
+    Ok(core::site_url(&storage::default_disk_url(&image.path).await?))
+}
+
+fn product(item: &CartItem, child: Option<&CartItem>) -> Value {
     let attributes: Vec<Value> = item
         .additional
         .as_ref()
@@ -314,8 +368,8 @@ async fn product(item: &CartItem) -> laravel::Result<Value> {
         })
         .unwrap_or_default();
 
-    Ok(json!({
-        "product_id": product_id(item).await?,
+    json!({
+        "product_id": line_id(item, child),
         "product_name": item.name.clone().unwrap_or_default(),
         "base_price": Price::of(&item.price_incl_tax, &item.price),
         "quantity": {
@@ -324,5 +378,5 @@ async fn product(item: &CartItem) -> laravel::Result<Value> {
             "quantity_unit": "szt.",
         },
         "product_attributes": attributes,
-    }))
+    })
 }

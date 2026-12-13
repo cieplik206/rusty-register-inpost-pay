@@ -1,7 +1,10 @@
 use laravel::http::Method;
+use laravel::model::create;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use rusty_register::models::checkout::{Cart, CartItem};
+use rusty_register::models::product::ProductImage;
+use rusty_register::support::storage;
 
 use crate::support::{self, Signer, app, confirm, disabled_app, fresh};
 
@@ -59,6 +62,7 @@ async fn a_bound_cart_is_the_basket_inpost_reads(app: Application) -> laravel::R
         "products": [{ "product_id": product.sku, "quantity": { "quantity": 2 } }],
         "consents": [{ "consent_id": "terms", "consent_version": support::TERMS_VERSION, "requirement_type": "REQUIRED_ALWAYS" }],
     }));
+    assert!(confirmed.json()["products"][0].get("product_image").is_none());
     assert!(fresh(&basket).await.bound);
 
     support::get(&app, &format!("/v1/izi/basket/{}", basket.id))
@@ -73,9 +77,25 @@ async fn a_bound_cart_is_the_basket_inpost_reads(app: Application) -> laravel::R
 async fn a_quantity_changed_in_the_shop_reaches_inpost(app: Application) -> laravel::Result<()> {
     let (_http, operator) = support::operator();
     let product = support::product("123.00", 10).await?;
+    storage::fake_remote_default_disk(|path| format!("https://media.example.test/{path}"));
+    for (position, path) in [(2u32, "back.jpg"), (1, "front.jpg")] {
+        create!(ProductImage {
+            product_id: product.id,
+            path: path,
+            position: position,
+        })
+        .await?;
+    }
     let browser = support::shopper(&app, &product, 2).await;
     let (_, basket) = support::bind(&app, &browser).await;
-    confirm(&app, &basket).await;
+    let image = "https://media.example.test/front.jpg";
+    confirm(&app, &basket)
+        .await
+        .assert_json_path("products.0.product_image", image);
+    support::get(&app, &format!("/v1/izi/basket/{}", basket.id))
+        .await
+        .assert_ok()
+        .assert_json_path("products.0.product_image", image);
 
     app.put("/api/checkout/cart")
         .with_cookies_from(&browser)
@@ -87,6 +107,7 @@ async fn a_quantity_changed_in_the_shop_reaches_inpost(app: Application) -> lara
         .basket(&basket.id.to_string())
         .expect("the basket was sent to InPost");
     assert_eq!(sent["products"][0]["quantity"]["quantity"], 3);
+    assert_eq!(sent["products"][0]["product_image"], image);
     assert_eq!(sent["summary"]["basket_final_price"]["gross"], 369.0);
 
     let updates = operator.updates(&basket.id.to_string());
